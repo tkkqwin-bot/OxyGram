@@ -6,9 +6,8 @@
 
 ## Установка на NetBSD
 
-1. Откройте [GitHub Actions → NetBSD amd64](https://github.com/tkkqwin-bot/OxyGram/actions/workflows/netbsd.yml) и выберите успешную сборку. В разделе **Artifacts** скачайте `oxygram-netbsd-11.1-amd64.zip`.
-2. Распакуйте ZIP. Внутри будет `oxygram-netbsd-11.1-amd64.tar.gz`. Если скачали его на хосте, перенесите этот файл в NetBSD, например через `scp`.
-3. В NetBSD установите зависимости и бинарник. Выполните команды от root в папке с `.tar.gz`.
+1. Скачайте `oxygram-netbsd-11.1-amd64.tar.gz` со страницы [Releases](https://github.com/tkkqwin-bot/OxyGram/releases). Если скачали его на хосте, перенесите файл в NetBSD, например через `scp`.
+2. В NetBSD установите зависимости и бинарник. Выполните команды от root в папке с `.tar.gz`.
 
    ```sh
    pkgin -y install qt6-qtbase
@@ -17,9 +16,9 @@
    install -m 755 oxygram /usr/local/bin/oxygram
    ```
 
-4. Откройте терминал в графической сессии под обычным пользователем и запустите `/usr/local/bin/oxygram`.
+3. Откройте терминал в графической сессии под обычным пользователем и запустите `/usr/local/bin/oxygram`.
 
-TDLib включена в бинарник из Actions. Для оригинальных виджетов и иконок Oxygen можно дополнительно установить `plasma6-oxygen` и `oxygen-icons`. Для цветных эмодзи и превью WebP пригодятся `noto-emoji-ttf` и `qt6-qtimageformats`.
+TDLib включена в бинарник из Releases. Для оригинальных виджетов и иконок Oxygen можно дополнительно установить `plasma6-oxygen` и `oxygen-icons`. Для цветных эмодзи и превью WebP пригодятся `noto-emoji-ttf` и `qt6-qtimageformats`.
 
 ## Возможности
 
@@ -42,4 +41,4 @@ TDLib включена в бинарник из Actions. Для оригинал
 sh build-netbsd.sh
 ```
 
-Скрипт устанавливает зависимости, собирает TDLib и устанавливает OxyGram в `/usr/local/bin`. Если нужны только бинарники, используйте архив из GitHub Actions.
+Скрипт устанавливает зависимости, собирает TDLib и устанавливает OxyGram в `/usr/local/bin`. Готовые бинарники доступны в Releases, промежуточные сборки — в [GitHub Actions](https://github.com/tkkqwin-bot/OxyGram/actions/workflows/netbsd.yml).

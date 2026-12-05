@@ -1,0 +1,47 @@
+name: Publish NetBSD release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and download the NetBSD build
+        run: |
+          set -euo pipefail
+          run_id=$(git for-each-ref --format='%(contents:subject)' "$GITHUB_REF")
+          [[ "$run_id" =~ ^NetBSD\ build\ ([0-9]+)$ ]]
+          run_id=${BASH_REMATCH[1]}
+          build_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+            --jq 'select(.conclusion == "success" and .path == ".github/workflows/netbsd.yml") | .head_sha')
+          test -n "$build_sha"
+          git diff --exit-code "$build_sha" HEAD -- src CMakeLists.txt build-netbsd.sh .github/build-on-netbsd.sh
+          gh run download "$run_id" --name oxygram-netbsd-11.1-amd64 --dir dist
+          cd dist
+          tar -tzf oxygram-netbsd-11.1-amd64.tar.gz | grep -Fx oxygram
+          sha256sum oxygram-netbsd-11.1-amd64.tar.gz > oxygram-netbsd-11.1-amd64.tar.gz.sha256
+      - name: Publish the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/oxygram-netbsd-11.1-amd64.tar.gz \
+            dist/oxygram-netbsd-11.1-amd64.tar.gz.sha256 \
+            --verify-tag --title "OxyGram $GITHUB_REF_NAME" --notes-file - <<'NOTES'
+          Готовая сборка OxyGram для **NetBSD 11.1 amd64 с X11**.
+
+          - `oxygram-netbsd-11.1-amd64.tar.gz` содержит бинарник с TDLib.
+          - `oxygram-netbsd-11.1-amd64.tar.gz.sha256` содержит контрольную сумму архива.
+
+          Установите `qt6-qtbase`, распакуйте архив и запустите `./oxygram` в графической сессии. При первом запуске OxyGram попросит `api_id` и `api_hash`.
+          NOTES

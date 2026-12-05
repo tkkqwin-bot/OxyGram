@@ -2,6 +2,8 @@ name: NetBSD amd64
 
 on:
   push:
+    branches:
+      - "**"
   pull_request:
   workflow_dispatch:
 
