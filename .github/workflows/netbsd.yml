@@ -1,0 +1,41 @@
+name: NetBSD amd64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build on NetBSD 11.1
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: "11.1"
+          arch: x86_64
+          mem: 6144
+          sync: rsync
+          copyback: true
+          prepare: pkgin -y update
+          run: |
+            set -eu
+            OXYGRAM_INSTALL_EXTRAS=0 OXYGRAM_STATIC_TDLIB=ON JOBS=2 WORK=/tmp/oxygram-deps sh build-netbsd.sh
+            ldd /usr/local/bin/oxygram > /tmp/oxygram-ldd.txt
+            cat /tmp/oxygram-ldd.txt
+            if grep -E 'not found|libtdjson' /tmp/oxygram-ldd.txt; then
+                exit 1
+            fi
+            tar -czf oxygram-netbsd-11.1-amd64.tar.gz -C /usr/local/bin oxygram
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxygram-netbsd-11.1-amd64
+          path: oxygram-netbsd-11.1-amd64.tar.gz
+          if-no-files-found: error
