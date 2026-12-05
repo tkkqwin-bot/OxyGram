@@ -24,26 +24,25 @@ jobs:
           mem: 6144
           sync: rsync
           copyback: true
-          prepare: |
-            set -eux
-            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
-            export PKG_PATH="https://ftp.NetBSD.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All"
-            if ! command -v pkgin >/dev/null; then
-                /usr/sbin/pkg_add pkgin
-            fi
-            printf '%s\n' "$PKG_PATH" > /usr/pkg/etc/pkgin/repositories.conf
-            pkgin -y update
           run: |
-            set -eux
-            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
-            uname -a
-            OXYGRAM_INSTALL_EXTRAS=0 OXYGRAM_STATIC_TDLIB=ON JOBS=2 WORK=/tmp/oxygram-deps sh build-netbsd.sh
-            ldd /usr/local/bin/oxygram > /tmp/oxygram-ldd.txt
-            cat /tmp/oxygram-ldd.txt
-            if grep -E 'not found|libtdjson' /tmp/oxygram-ldd.txt; then
-                exit 1
-            fi
-            tar -czf oxygram-netbsd-11.1-amd64.tar.gz -C /usr/local/bin oxygram
+            mkfifo /tmp/oxygram-ci-log
+            tee "$PWD/netbsd-build.log" </tmp/oxygram-ci-log &
+            logger=$!
+            result=0
+            sh .github/build-on-netbsd.sh >/tmp/oxygram-ci-log 2>&1 || result=$?
+            wait "$logger"
+            rm /tmp/oxygram-ci-log
+            printf '%s\n' "$result" >netbsd-build.status
+      - name: Check NetBSD build result
+        run: |
+          if [ "$(cat netbsd-build.status)" != 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          log = "\n".join(Path("netbsd-build.log").read_text(errors="replace").splitlines()[-25:])[-3500:]
+          print("::error::" + log.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PY
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: oxygram-netbsd-11.1-amd64

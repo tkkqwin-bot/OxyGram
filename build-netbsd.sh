@@ -11,7 +11,9 @@ WORK=${WORK:-/usr/local/src}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 echo "==> Пакеты"
-pkgin -y install cmake gperf git qt6-qtbase
+if [ "${OXYGRAM_INSTALL_PACKAGES:-1}" != 0 ]; then
+    pkgin -y install cmake gperf git qt6-qtbase
+fi
 # Настоящий стиль Oxygen и иконки. Если пакетов нет, будет Fusion с палитрой Oxygen.
 if [ "${OXYGRAM_INSTALL_EXTRAS:-1}" != 0 ]; then
     pkgin -y install qt6-qtimageformats || echo "!!! Не установлен плагин WebP"
