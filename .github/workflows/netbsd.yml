@@ -24,9 +24,19 @@ jobs:
           mem: 6144
           sync: rsync
           copyback: true
-          prepare: pkgin -y update
+          prepare: |
+            set -eux
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
+            export PKG_PATH="https://ftp.NetBSD.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All"
+            if ! command -v pkgin >/dev/null; then
+                /usr/sbin/pkg_add pkgin
+            fi
+            printf '%s\n' "$PKG_PATH" > /usr/pkg/etc/pkgin/repositories.conf
+            pkgin -y update
           run: |
-            set -eu
+            set -eux
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
+            uname -a
             OXYGRAM_INSTALL_EXTRAS=0 OXYGRAM_STATIC_TDLIB=ON JOBS=2 WORK=/tmp/oxygram-deps sh build-netbsd.sh
             ldd /usr/local/bin/oxygram > /tmp/oxygram-ldd.txt
             cat /tmp/oxygram-ldd.txt
