@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+#include "chatpresentation.h"
+#include "mediapicker.h"
 #include "settingsdialog.h"
 #include "tdclient.h"
 
@@ -7,8 +9,10 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
@@ -21,8 +25,10 @@
 #include <QPainterPath>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QResizeEvent>
 #include <QScrollBar>
 #include <QSettings>
+#include <QShortcut>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -30,6 +36,7 @@
 #include <QSysInfo>
 #include <QTextDocument>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -37,8 +44,12 @@
 
 namespace {
 
-constexpr int kChatIdRole = Qt::UserRole + 1;
 constexpr int kAvatarSize = 40;
+
+const auto kChromeStyle = QStringLiteral(
+    "QFrame#oxygenChrome { border: 1px solid palette(mid); border-radius: 7px;"
+    "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 palette(midlight),"
+    "stop:0.48 palette(button), stop:1 palette(window)); }");
 
 QIcon themedIcon(const char *name, QStyle::StandardPixmap fallback)
 {
@@ -162,7 +173,30 @@ int fileId(const QJsonObject &file)
     return file.value("id").toInt();
 }
 
+QString chatListTime(qint64 seconds)
+{
+    if (seconds <= 0) {
+        return {};
+    }
+    const auto time = QDateTime::fromSecsSinceEpoch(seconds);
+    return time.toString(time.date() == QDate::currentDate() ? QStringLiteral("HH:mm") : QStringLiteral("dd.MM"));
+}
+
 }  // namespace
+
+int ChatView::cardWidth(bool leftWithAvatars) const
+{
+    const int available = viewport()->width() - 32 - (leftWithAvatars ? MessageAvatarGutter : 0);
+    return qBound(72, available * 4 / 5, 510);
+}
+
+void ChatView::resizeEvent(QResizeEvent *event)
+{
+    QTextBrowser::resizeEvent(event);
+    if (event->size().width() != event->oldSize().width()) {
+        emit widthChanged();
+    }
+}
 
 QVariant ChatView::loadResource(int type, const QUrl &name)
 {
@@ -188,10 +222,16 @@ MainWindow::MainWindow(QWidget *parent)
     connect(quit, &QAction::triggered, qApp, &QApplication::quit);
 
     QMenu *settingsMenu = menuBar()->addMenu(QStringLiteral("&Настройка"));
-    QAction *configure = settingsMenu->addAction(themedIcon("configure", QStyle::SP_FileDialogDetailedView),
+    QAction *configure = settingsMenu->addAction(themedIcon("preferences-system", QStyle::SP_FileDialogDetailedView),
                                                  QStringLiteral("&Настроить Oxygram..."));
     configure->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+,")));
     connect(configure, &QAction::triggered, this, &MainWindow::openSettings);
+    auto *viewMenu = menuBar()->addMenu(QStringLiteral("&Вид"));
+    auto *fullScreen = viewMenu->addAction(QStringLiteral("&Полноэкранный режим"));
+    fullScreen->setShortcut(Qt::Key_F11);
+    connect(fullScreen, &QAction::triggered, this, [this] {
+        setWindowState(windowState() ^ Qt::WindowFullScreen);
+    });
 
     QMenu *helpMenu = menuBar()->addMenu(QStringLiteral("&Справка"));
     QAction *about = helpMenu->addAction(themedIcon("help-about", QStyle::SP_MessageBoxInformation),
@@ -203,18 +243,25 @@ MainWindow::MainWindow(QWidget *parent)
     });
 
     // Left: search + chat list
-    auto *left = new QWidget;
+    auto *left = new QFrame;
+    left->setObjectName(QStringLiteral("oxygenChrome"));
+    left->setStyleSheet(kChromeStyle);
+    left->setMinimumWidth(174);
     auto *leftLayout = new QVBoxLayout(left);
-    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setContentsMargins(5, 5, 5, 5);
+    leftLayout->setSpacing(6);
     filter_ = new QLineEdit;
-    filter_->setPlaceholderText(QStringLiteral("Поиск..."));
+    filter_->setPlaceholderText(QStringLiteral("Поиск по чатам"));
+    filter_->setToolTip(QStringLiteral("Поиск по чатам (Ctrl+K)"));
+    filter_->setMinimumHeight(32);
     filter_->setClearButtonEnabled(true);
     filter_->addAction(themedIcon("edit-find", QStyle::SP_FileDialogContentsView), QLineEdit::LeadingPosition);
     chatList_ = new QListWidget;
+    chatList_->setItemDelegate(new ChatListDelegate(chatList_));
     chatList_->setIconSize(QSize(kAvatarSize, kAvatarSize));
-    chatList_->setAlternatingRowColors(true);
+    chatList_->setMouseTracking(true);
     chatList_->setUniformItemSizes(true);
-    chatList_->setTextElideMode(Qt::ElideRight);
+    chatList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     leftLayout->addWidget(filter_);
     leftLayout->addWidget(chatList_);
 
@@ -222,32 +269,74 @@ MainWindow::MainWindow(QWidget *parent)
     auto *right = new QWidget;
     auto *rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(0, 0, 0, 0);
-    chatTitle_ = new QLabel(QStringLiteral("Выберите чат слева"));
+    rightLayout->setSpacing(6);
+    auto *header = new QFrame;
+    header->setObjectName(QStringLiteral("oxygenChrome"));
+    header->setStyleSheet(kChromeStyle);
+    auto *headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(10, 6, 10, 6);
+    chatAvatar_ = new QLabel;
+    chatAvatar_->setFixedSize(34, 34);
+    chatTitle_ = new QLabel(QStringLiteral("Переписка"));
+    chatTitle_->setTextFormat(Qt::PlainText);
+    chatTitle_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     QFont titleFont = chatTitle_->font();
     titleFont.setBold(true);
-    titleFont.setPointSizeF(titleFont.pointSizeF() * 1.25);
     chatTitle_->setFont(titleFont);
-    chatTitle_->setContentsMargins(4, 4, 4, 4);
+    headerLayout->addWidget(chatAvatar_);
+    headerLayout->addWidget(chatTitle_, 1);
+    auto *configureButton = new QToolButton(header);
+    configureButton->setDefaultAction(configure);
+    configureButton->setIconSize(QSize(22, 22));
+    configureButton->setAccessibleName(QStringLiteral("Настроить OxyGram"));
+    headerLayout->addWidget(configureButton);
+    chatAvatar_->setPixmap(themedIcon("internet-telephony", QStyle::SP_FileDialogInfoView).pixmap(30, 30));
     view_ = new ChatView;
     view_->setOpenLinks(false);
     view_->setOpenExternalLinks(false);
-    auto *inputRow = new QHBoxLayout;
+    view_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    view_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    view_->setMinimumWidth(165);
+    auto *composer = new QFrame;
+    composer->setObjectName(QStringLiteral("oxygenChrome"));
+    composer->setStyleSheet(kChromeStyle);
+    auto *inputRow = new QHBoxLayout(composer);
+    inputRow->setContentsMargins(6, 5, 6, 5);
     input_ = new QLineEdit;
     input_->setPlaceholderText(QStringLiteral("Напишите сообщение..."));
+    input_->setMinimumHeight(36);
     input_->setEnabled(false);
+    mediaButton_ = new QPushButton(themedIcon("face-smile", QStyle::SP_FileDialogListView),
+                                    QStringLiteral("GIF"));
+    mediaButton_->setAccessibleName(QStringLiteral("Стикеры и GIF"));
+    mediaButton_->setToolTip(mediaButton_->accessibleName());
+    mediaButton_->setIconSize(QSize(22, 22));
+    mediaButton_->setEnabled(false);
+    mediaButton_->setMinimumHeight(36);
+    jumpButton_ = new QPushButton(themedIcon("go-bottom", QStyle::SP_ArrowDown), QString());
+    jumpButton_->setAccessibleName(QStringLiteral("К последним сообщениям"));
+    jumpButton_->setToolTip(jumpButton_->accessibleName());
+    jumpButton_->setMinimumHeight(36);
+    jumpButton_->hide();
     sendButton_ = new QPushButton(themedIcon("mail-send", QStyle::SP_ArrowForward), QStringLiteral("&Отправить"));
+    sendButton_->setIconSize(QSize(22, 22));
     sendButton_->setEnabled(false);
-    inputRow->addWidget(input_);
+    sendButton_->setMinimumHeight(36);
+    inputRow->addWidget(jumpButton_);
+    inputRow->addWidget(mediaButton_);
+    inputRow->addWidget(input_, 1);
     inputRow->addWidget(sendButton_);
-    rightLayout->addWidget(chatTitle_);
+    rightLayout->addWidget(header);
     rightLayout->addWidget(view_);
-    rightLayout->addLayout(inputRow);
+    rightLayout->addWidget(composer);
 
     auto *splitter = new QSplitter;
     splitter->addWidget(left);
     splitter->addWidget(right);
+    splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 1);
-    splitter->setSizes({300, 680});
+    splitter->setSizes({310, 670});
+    splitter->setChildrenCollapsible(false);
     auto *central = new QWidget;
     auto *centralLayout = new QVBoxLayout(central);
     centralLayout->setContentsMargins(6, 6, 6, 6);
@@ -268,22 +357,71 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(chatList_, &QListWidget::itemSelectionChanged, this, &MainWindow::onChatSelected);
     connect(filter_, &QLineEdit::textChanged, this, &MainWindow::onFilter);
+    new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this, [this] {
+        filter_->setFocus();
+        filter_->selectAll();
+    });
     connect(input_, &QLineEdit::returnPressed, this, &MainWindow::onSend);
     connect(sendButton_, &QPushButton::clicked, this, &MainWindow::onSend);
+    connect(mediaButton_, &QPushButton::clicked, this, &MainWindow::openMediaPicker);
     connect(view_, &QTextBrowser::anchorClicked, this, &MainWindow::onAnchorClicked);
+    connect(view_, &ChatView::widthChanged, this, &MainWindow::scheduleRender);
     connect(view_->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::onHistoryScrolled);
+    auto *historyScroll = view_->verticalScrollBar();
+    connect(historyScroll, &QScrollBar::valueChanged, this, &MainWindow::updateJumpButton);
+    connect(historyScroll, &QScrollBar::rangeChanged, this, &MainWindow::updateJumpButton);
+    connect(jumpButton_, &QPushButton::clicked, this, [historyScroll] { historyScroll->setValue(historyScroll->maximum()); });
 
     td_ = new TdClient(this);
     connect(td_, &TdClient::update, this, &MainWindow::onUpdate);
+    renderMessages();
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && renderTimer_) {
+        updateChatLayout();
+    }
+}
+
+void MainWindow::updateChatLayout()
+{
+    const bool wide = (isFullScreen() || isMaximized()) && QSettings().value("ui/wideChatLayout", true).toBool();
+    if (leftWithAvatars_ != wide) {
+        leftWithAvatars_ = wide;
+        scheduleRender();
+    }
+}
+
+void MainWindow::updateJumpButton()
+{
+    const auto *bar = view_->verticalScrollBar();
+    jumpButton_->setVisible(currentChat_ != 0 && bar->maximum() - bar->value() > 64);
 }
 
 void MainWindow::openSettings()
 {
     SettingsDialog dialog(td_, this);
+    connect(&dialog, &SettingsDialog::appearanceChanged, this, [this] {
+        initials_.clear();
+        updateChatLayout();
+        scheduleChatListRebuild();
+        scheduleRender();
+    });
     dialog.exec();
-    initials_.clear();  // font may have changed
-    scheduleChatListRebuild();
-    scheduleRender();
+}
+
+void MainWindow::openMediaPicker()
+{
+    if (currentChat_ == 0) {
+        return;
+    }
+    const qint64 chatId = currentChat_;
+    MediaPicker picker(*td_, this);
+    if (picker.exec() == QDialog::Accepted && !picker.content().isEmpty() && currentChat_ == chatId) {
+        sendContent(chatId, picker.content());
+    }
 }
 
 // ---------------------------------------------------------------- updates
@@ -312,19 +450,25 @@ void MainWindow::onUpdate(const QJsonObject &u)
         connection_->setText(states.value(u.value("state").toObject().value("@type").toString()));
     } else if (type == QLatin1String("updateUser")) {
         const QJsonObject user = u.value("user").toObject();
+        const qint64 id = user.value("id").toInteger();
         const QString name = (user.value("first_name").toString() + QLatin1Char(' ')
                               + user.value("last_name").toString()).trimmed();
-        users_.insert(user.value("id").toInteger(), name);
+        const int photo = fileId(user.value("profile_photo").toObject().value("small").toObject());
+        if (users_.value(id) != name || userPhotoFiles_.value(id) != photo) {
+            users_.insert(id, name);
+            userPhotoFiles_.insert(id, photo);
+            if (!messages_.isEmpty()) {
+                scheduleRender();
+            }
+        }
     } else if (type == QLatin1String("updateNewChat")) {
         const QJsonObject c = u.value("chat").toObject();
         Chat &chat = chatRef(c.value("id").toInteger());
         chat.title = c.value("title").toString();
         chat.unread = c.value("unread_count").toInt();
         chat.photoFileId = fileId(c.value("photo").toObject().value("small").toObject());
-        const QJsonObject last = c.value("last_message").toObject();
-        if (!last.isEmpty()) {
-            chat.lastText = contentText(last.value("content").toObject());
-        }
+        chat.lastReadOutbox = c.value("last_read_outbox_message_id").toInteger();
+        setLastMessage(chat, c.value("last_message").toObject());
         setChatPositions(chat, c.value("positions").toArray());
         scheduleChatListRebuild();
     } else if (type == QLatin1String("updateChatTitle")) {
@@ -332,13 +476,16 @@ void MainWindow::onUpdate(const QJsonObject &u)
         chat.title = u.value("title").toString();
         initials_.remove(chat.id);
         if (chat.id == currentChat_) {
-            chatTitle_->setText(chat.title);
+            updateChatHeader();
         }
         scheduleChatListRebuild();
     } else if (type == QLatin1String("updateChatPhoto")) {
         Chat &chat = chatRef(u.value("chat_id").toInteger());
         chat.photoFileId = fileId(u.value("photo").toObject().value("small").toObject());
         avatars_.remove(chat.id);
+        if (chat.id == currentChat_) {
+            updateChatHeader();
+        }
         scheduleChatListRebuild();
     } else if (type == QLatin1String("updateChatPosition")) {
         Chat &chat = chatRef(u.value("chat_id").toInteger());
@@ -346,20 +493,25 @@ void MainWindow::onUpdate(const QJsonObject &u)
         scheduleChatListRebuild();
     } else if (type == QLatin1String("updateChatLastMessage")) {
         Chat &chat = chatRef(u.value("chat_id").toInteger());
-        const QJsonObject last = u.value("last_message").toObject();
-        chat.lastText = last.isEmpty() ? QString() : contentText(last.value("content").toObject());
+        setLastMessage(chat, u.value("last_message").toObject());
         setChatPositions(chat, u.value("positions").toArray());
         scheduleChatListRebuild();
     } else if (type == QLatin1String("updateChatReadInbox")) {
         chatRef(u.value("chat_id").toInteger()).unread = u.value("unread_count").toInt();
         scheduleChatListRebuild();
+    } else if (type == QLatin1String("updateChatReadOutbox")) {
+        Chat &chat = chatRef(u.value("chat_id").toInteger());
+        chat.lastReadOutbox = u.value("last_read_outbox_message_id").toInteger();
+        if (chat.id == currentChat_) {
+            scheduleRender();
+        }
     } else if (type == QLatin1String("updateNewMessage")) {
         const QJsonObject message = u.value("message").toObject();
         if (message.value("chat_id").toInteger() == currentChat_) {
             addMessage(message);
             scheduleRender();
         }
-    } else if (type == QLatin1String("updateMessageSendSucceeded")) {
+    } else if (type == QLatin1String("updateMessageSendSucceeded") || type == QLatin1String("updateMessageSendFailed")) {
         const QJsonObject message = u.value("message").toObject();
         if (message.value("chat_id").toInteger() == currentChat_) {
             messages_.remove(u.value("old_message_id").toInteger());
@@ -536,6 +688,12 @@ void MainWindow::setChatPosition(Chat &chat, const QJsonObject &position)
     }
 }
 
+void MainWindow::setLastMessage(Chat &chat, const QJsonObject &message)
+{
+    chat.lastText = message.isEmpty() ? QString() : contentText(message.value("content").toObject()).simplified();
+    chat.lastMessageDate = message.value("date").toInteger();
+}
+
 void MainWindow::loadMoreChats(int round)
 {
     if (round >= 5) {
@@ -569,10 +727,18 @@ QIcon MainWindow::chatIcon(const Chat &chat)
     if (chat.photoFileId != 0 && !avatarRequested_.contains(chat.photoFileId)) {
         avatarRequested_.insert(chat.photoFileId);
         const qint64 chatId = chat.id;
-        td_->downloadFile(chat.photoFileId, 1, [this, chatId](const QString &path) {
+        const int photoFileId = chat.photoFileId;
+        td_->downloadFile(photoFileId, 1, [this, chatId, photoFileId](const QString &path) {
             const QImage image(path);
-            if (!image.isNull()) {
+            const auto chat = chats_.constFind(chatId);
+            if (chat != chats_.cend() && chat->photoFileId == photoFileId && !image.isNull()) {
                 avatars_.insert(chatId, roundAvatar(image));
+                if (chatId == currentChat_) {
+                    updateChatHeader();
+                }
+                if (leftWithAvatars_) {
+                    scheduleRender();
+                }
                 scheduleChatListRebuild();
             }
         });
@@ -581,6 +747,16 @@ QIcon MainWindow::chatIcon(const Chat &chat)
         initials_.insert(chat.id, initialsAvatar(chat.id, chat.title));
     }
     return initials_.value(chat.id);
+}
+
+void MainWindow::updateChatHeader()
+{
+    const auto chat = chats_.constFind(currentChat_);
+    if (chat != chats_.cend()) {
+        chatTitle_->setText(chat->title);
+        chatTitle_->setToolTip(chat->title);
+        chatAvatar_->setPixmap(chatIcon(*chat).pixmap(34, 34));
+    }
 }
 
 void MainWindow::rebuildChatList()
@@ -599,26 +775,17 @@ void MainWindow::rebuildChatList()
     const int scroll = chatList_->verticalScrollBar()->value();
     chatList_->clear();
     for (const Chat *chat : visible) {
-        QString preview = chat->lastText;
-        preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
-        if (preview.size() > 60) {
-            preview = preview.left(60) + QStringLiteral("…");
-        }
-        QString title = chat->title;
-        if (chat->unread > 0) {
-            title += QStringLiteral("  (%1)").arg(chat->unread);
-        }
-        auto *item = new QListWidgetItem(chatIcon(*chat), title + QLatin1Char('\n') + preview);
-        item->setData(kChatIdRole, chat->id);
+        auto *item = new QListWidgetItem(chatIcon(*chat), chat->title);
+        item->setData(ChatIdRole, chat->id);
+        item->setData(ChatTitleRole, chat->title);
+        item->setData(ChatPreviewRole, chat->lastText);
+        item->setData(ChatTimeRole, chatListTime(chat->lastMessageDate));
+        item->setData(ChatUnreadRole, chat->unread);
+        item->setData(Qt::AccessibleDescriptionRole, chat->lastText);
         item->setToolTip(chat->title);
-        if (chat->unread > 0) {
-            QFont font = item->font();
-            font.setBold(true);
-            item->setFont(font);
-        }
         chatList_->addItem(item);
         if (chat->id == currentChat_) {
-            item->setSelected(true);
+            chatList_->setCurrentItem(item);
         }
     }
     onFilter(filter_->text());
@@ -641,7 +808,7 @@ void MainWindow::onChatSelected()
     if (selected.isEmpty()) {
         return;
     }
-    const qint64 chatId = selected.first()->data(kChatIdRole).toLongLong();
+    const qint64 chatId = selected.first()->data(ChatIdRole).toLongLong();
     if (chatId == currentChat_) {
         return;
     }
@@ -655,8 +822,9 @@ void MainWindow::onChatSelected()
     imageRequested_.clear();
     loadingHistory_ = false;
     historyEnd_ = false;
-    chatTitle_->setText(chats_.value(chatId).title);
+    updateChatHeader();
     input_->setEnabled(true);
+    mediaButton_->setEnabled(true);
     sendButton_->setEnabled(true);
     input_->setFocus();
     renderMessages();
@@ -731,6 +899,62 @@ QString MainWindow::senderName(const QJsonObject &message) const
     return chats_.value(sender.value("chat_id").toInteger()).title;
 }
 
+QIcon MainWindow::senderAvatar(const QJsonObject &message)
+{
+    const auto sender = message.value("sender_id").toObject();
+    if (sender.value("@type").toString() == QLatin1String("messageSenderChat")) {
+        const qint64 id = sender.value("chat_id").toInteger();
+        const auto chat = chats_.constFind(id);
+        return chat != chats_.cend() ? chatIcon(*chat) : initialsAvatar(id, senderName(message));
+    }
+    const qint64 id = sender.value("user_id").toInteger();
+    const int photo = userPhotoFiles_.value(id);
+    const auto icon = userAvatars_.constFind(photo);
+    if (icon != userAvatars_.cend()) {
+        return icon.value();
+    }
+    if (photo > 0 && !userAvatarsRequested_.contains(photo)) {
+        userAvatarsRequested_.insert(photo);
+        td_->downloadFile(photo, 1, [this, photo](const QString &path) {
+            const QImage image(path);
+            if (!image.isNull()) {
+                userAvatars_.insert(photo, roundAvatar(image));
+                if (leftWithAvatars_) {
+                    scheduleRender();
+                }
+            }
+        });
+    }
+    return initialsAvatar(id, users_.value(id, senderName(message)));
+}
+
+QString MainWindow::replyPreview(const QJsonObject &message) const
+{
+    const auto reply = message.value("reply_to").toObject();
+    if (reply.value("@type").toString() != QLatin1String("messageReplyToMessage")) {
+        return {};
+    }
+    const qint64 chatId = reply.value("chat_id").toInteger();
+    const qint64 messageId = reply.value("message_id").toInteger();
+    const bool sameChat = chatId == 0 || chatId == currentChat_;
+    const auto original = sameChat ? messages_.constFind(messageId) : messages_.cend();
+    QString text = reply.value("quote").toObject().value("text").toObject().value("text").toString();
+    if (text.isEmpty()) {
+        const auto content = original != messages_.cend() ? original->value("content").toObject()
+                                                          : reply.value("content").toObject();
+        if (!content.isEmpty()) {
+            text = contentText(content);
+        }
+    }
+    if (text.trimmed().isEmpty()) {
+        return QStringLiteral("Ответ на сообщение");
+    }
+    const QString author = original != messages_.cend() ? senderName(*original) : QString();
+    const QString quote = author.isEmpty() ? text : author + QStringLiteral(" · ") + text;
+    return QFontMetrics(view_->font()).elidedText(quote.simplified(), Qt::ElideRight,
+                                                 view_->cardWidth(leftWithAvatars_) - 42);
+}
+
 void MainWindow::scheduleRender()
 {
     if (!renderTimer_->isActive()) {
@@ -740,7 +964,7 @@ void MainWindow::scheduleRender()
 
 // ---------------------------------------------------------------- media
 
-QString MainWindow::imageHtml(const QJsonObject &file, int maxSide, const QString &href,
+QString MainWindow::imageHtml(const QJsonObject &file, int maxSide, const QString &href, int &mediaWidth,
                               const QJsonObject &minithumbnail)
 {
     const int id = fileId(file);
@@ -748,10 +972,8 @@ QString MainWindow::imageHtml(const QJsonObject &file, int maxSide, const QStrin
         return QString();
     }
     const QString key = QString::number(id);
-    QString img;
-    if (view_->images.contains(key)) {
-        img = QStringLiteral("<img src=\"tdimg:%1\">").arg(key);
-    } else {
+    QString displayKey = key;
+    if (!view_->images.contains(key)) {
         if (!imageRequested_.contains(id)) {
             imageRequested_.insert(id);
             td_->downloadFile(id, 8, [this, id, maxSide](const QString &path) {
@@ -777,8 +999,19 @@ QString MainWindow::imageHtml(const QJsonObject &file, int maxSide, const QStrin
                                                           Qt::SmoothTransformation));
             }
         }
-        img = view_->images.contains(miniKey) ? QStringLiteral("<img src=\"tdimg:%1\">").arg(miniKey)
-                                              : QStringLiteral("<i>[загрузка...]</i>");
+        displayKey = miniKey;
+    }
+    const auto preview = view_->images.constFind(displayKey);
+    QString img = QStringLiteral("<i>[загрузка...]</i>");
+    if (preview != view_->images.cend()) {
+        QSize displaySize = preview->size();
+        const int maxWidth = view_->cardWidth(leftWithAvatars_) - 30;
+        if (displaySize.width() > maxWidth) {
+            displaySize.scale(maxWidth, displaySize.height(), Qt::KeepAspectRatio);
+        }
+        img = QStringLiteral("<img src=\"tdimg:%1\" width=\"%2\" height=\"%3\">")
+                  .arg(displayKey).arg(displaySize.width()).arg(displaySize.height());
+        mediaWidth = displaySize.width();
     }
     if (!href.isEmpty()) {
         img = QStringLiteral("<a href=\"%1\">%2</a>").arg(href, img);
@@ -794,7 +1027,7 @@ QString MainWindow::fileLinks(const QJsonObject &file, const QString &name, cons
         .arg(QString::number(id), openText);
 }
 
-QString MainWindow::messageBody(const QJsonObject &content)
+QString MainWindow::messageBody(const QJsonObject &content, int &mediaWidth)
 {
     const QString type = content.value("@type").toString();
     const QString caption = linkify(content.value("caption").toObject().value("text").toString());
@@ -824,7 +1057,7 @@ QString MainWindow::messageBody(const QJsonObject &content)
         const QJsonObject full = sizes.last().toObject().value("photo").toObject();
         fileNames_.insert(fileId(full), QStringLiteral("photo.jpg"));
         const QString img = imageHtml(preview.value("photo").toObject(), 360,
-                                      QStringLiteral("tdopen:%1").arg(fileId(full)),
+                                      QStringLiteral("tdopen:%1").arg(fileId(full)), mediaWidth,
                                       photo.value("minithumbnail").toObject());
         return withCaption(img.isEmpty() ? QStringLiteral("[Фото]") : img);
     }
@@ -855,7 +1088,7 @@ QString MainWindow::messageBody(const QJsonObject &content)
         }
         const QString href = QStringLiteral("tdopen:%1").arg(fileId(file));
         const QString thumb = imageHtml(media.value("thumbnail").toObject().value("file").toObject(),
-                                        type == QLatin1String("messageVideoNote") ? 200 : 360, href,
+                                        type == QLatin1String("messageVideoNote") ? 200 : 360, href, mediaWidth,
                                         media.value("minithumbnail").toObject());
         QString html = thumb.isEmpty() ? QString() : thumb + QStringLiteral("<br>");
         html += fileLinks(file, name, label);
@@ -877,7 +1110,7 @@ QString MainWindow::messageBody(const QJsonObject &content)
                 file = thumbnail.value("file").toObject();
             }
         }
-        const QString img = file.isEmpty() ? QString() : imageHtml(file, 160, QString());
+        const QString img = file.isEmpty() ? QString() : imageHtml(file, 160, QString(), mediaWidth);
         return img.isEmpty() ? QStringLiteral("<span style=\"font-size:xx-large\">%1</span>").arg(emoji.toHtmlEscaped())
                              : img;
     }
@@ -962,34 +1195,73 @@ void MainWindow::onAnchorClicked(const QUrl &url)
 
 void MainWindow::renderMessages()
 {
-    const QColor highlight = palette().color(QPalette::Highlight);
-    const QColor muted = palette().color(QPalette::PlaceholderText);
-
-    QString html;
+    QScrollBar *bar = view_->verticalScrollBar();
+    const int fromBottom = bar->maximum() - bar->value();
+    rendering_ = true;
+    // The old document remains visible while constructing the replacement.
+    auto *document = new QTextDocument(view_);
+    document->setDefaultFont(view_->font());
+    ChatTranscript transcript(*document, view_->palette(), view_->cardWidth(leftWithAvatars_), leftWithAvatars_);
+    if (messages_.isEmpty()) {
+        transcript.showEmpty(currentChat_ != 0);
+    }
+    const auto chat = chats_.constFind(currentChat_);
+    const qint64 lastRead = chat != chats_.cend() ? chat->lastReadOutbox : 0;
+    QDate previousDate;
+    qint64 previousSeconds = 0;
+    QJsonObject previousSender;
+    bool previousOutgoing = false;
     QJsonArray newlyViewed;
     for (auto it = messages_.cbegin(); it != messages_.cend(); ++it) {
         const QJsonObject &m = it.value();
         const bool outgoing = m.value("is_outgoing").toBool();
-        const QString time = QDateTime::fromSecsSinceEpoch(m.value("date").toInteger())
-                                 .toString(QStringLiteral("dd.MM hh:mm"));
-        const QString nameColor = outgoing ? highlight.darker(130).name() : QStringLiteral("#2f6e1e");
-        html += QStringLiteral("<p style=\"margin:4px 2px;\"><b style=\"color:%1\">%2</b>"
-                               " <span style=\"color:%3; font-size:small\">%4</span><br>%5</p>")
-                    .arg(nameColor, senderName(m).toHtmlEscaped(), muted.name(), time,
-                         messageBody(m.value("content").toObject()));
+        const qint64 seconds = m.value("date").toInteger();
+        const QDateTime time = QDateTime::fromSecsSinceEpoch(seconds);
+        const bool sameDay = previousDate == time.date();
+        if (!sameDay) {
+            transcript.addDay(time.date());
+        }
+        const QJsonObject sender = m.value("sender_id").toObject();
+        const QJsonObject content = m.value("content").toObject();
+        MessageCard card;
+        card.outgoing = outgoing;
+        card.grouped = sameDay && outgoing == previousOutgoing && sender == previousSender
+                       && seconds >= previousSeconds && seconds - previousSeconds <= 300;
+        if (!card.grouped && !outgoing) {
+            card.author = senderName(m);
+        }
+        if (leftWithAvatars_ && !card.grouped) {
+            card.avatar = senderAvatar(m).pixmap(30, 30).toImage();
+        }
+        card.bodyHtml = messageBody(content, card.mediaWidth);
+        card.plainText = contentText(content);
+        card.quote = replyPreview(m);
+        card.time = time.toString(QStringLiteral("HH:mm"));
+        if (outgoing) {
+            const QString state = m.value("sending_state").toObject().value("@type").toString();
+            if (state == QLatin1String("messageSendingStatePending")) {
+                card.status = QStringLiteral("· отправляется");
+            } else if (state == QLatin1String("messageSendingStateFailed")) {
+                card.status = QStringLiteral("· ошибка отправки");
+            } else {
+                card.status = it.key() <= lastRead ? QStringLiteral("✓✓") : QStringLiteral("✓");
+            }
+        }
+        transcript.addMessage(card);
+        previousDate = time.date();
+        previousSeconds = seconds;
+        previousSender = sender;
+        previousOutgoing = outgoing;
         if (!outgoing && !viewed_.contains(it.key())) {
             viewed_.insert(it.key());
             newlyViewed.append(it.key());
         }
     }
 
-    // Keep the same distance from the bottom (sticks to bottom, survives loading older messages).
-    QScrollBar *bar = view_->verticalScrollBar();
-    const int fromBottom = bar->maximum() - bar->value();
-    rendering_ = true;  // don't treat our own scrolling as "user scrolled to top"
-    view_->setHtml(html);
+    view_->setDocument(document);
     bar->setValue(bar->maximum() - fromBottom);
     rendering_ = false;
+    updateJumpButton();
 
     if (currentChat_ != 0 && !newlyViewed.isEmpty()) {
         td_->send(QJsonObject{
@@ -1009,13 +1281,18 @@ void MainWindow::onSend()
         return;
     }
     input_->clear();
+    sendContent(currentChat_, {
+        {"@type", "inputMessageText"},
+        {"text", QJsonObject{{"@type", "formattedText"}, {"text", text}}},
+    });
+}
+
+void MainWindow::sendContent(qint64 chatId, const QJsonObject &content)
+{
     td_->send(QJsonObject{
         {"@type", "sendMessage"},
-        {"chat_id", currentChat_},
-        {"input_message_content", QJsonObject{
-            {"@type", "inputMessageText"},
-            {"text", QJsonObject{{"@type", "formattedText"}, {"text", text}}},
-        }},
+        {"chat_id", chatId},
+        {"input_message_content", content},
     }, [this](const QJsonObject &result) {
         if (result.value("@type").toString() == QLatin1String("error")) {
             statusBar()->showMessage(QStringLiteral("Не отправлено: ") + result.value("message").toString(), 8000);

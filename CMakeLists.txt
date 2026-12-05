@@ -17,6 +17,8 @@ add_executable(oxygram
     src/mainwindow.h src/mainwindow.cpp
     src/settingsdialog.h src/settingsdialog.cpp
     src/appearance.h src/appearance.cpp
+    src/chatpresentation.h src/chatpresentation.cpp
+    src/mediapicker.h src/mediapicker.cpp
 )
 if(OXYGRAM_STATIC_TDLIB)
     set(tdjson_target Td::TdJsonStatic)

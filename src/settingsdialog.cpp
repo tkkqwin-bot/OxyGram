@@ -155,7 +155,7 @@ QWidget *SettingsDialog::createAppearancePage()
     style_ = new QComboBox;
     const auto styles = QStyleFactory::keys();
     const auto oxygen = QStringLiteral("Oxygen");
-    style_->addItem(QStringLiteral("Авто (Oxygen → Fusion)"), oxygen);
+    style_->addItem(QStringLiteral("Oxygen (автовыбор)"), oxygen);
     for (const QString &key : styles) {
         if (key.compare(oxygen, Qt::CaseInsensitive) != 0) {
             style_->addItem(key, key);
@@ -165,8 +165,13 @@ QWidget *SettingsDialog::createAppearancePage()
                                          Qt::UserRole, Qt::MatchFixedString);
     style_->setCurrentIndex(current >= 0 ? current : 0);
 
-    oxygenPalette_ = new QCheckBox(QStringLiteral("Цветовая схема Oxygen"));
-    oxygenPalette_->setChecked(settings.value("ui/oxygenPalette", true).toBool());
+    theme_ = new QComboBox;
+    theme_->addItem(QStringLiteral("Светлая Oxygen"), QStringLiteral("light"));
+    theme_->addItem(QStringLiteral("Тёмная Oxygen"), QStringLiteral("dark"));
+    theme_->addItem(QStringLiteral("Системная"), QStringLiteral("system"));
+    theme_->setCurrentIndex(qMax(0, theme_->findData(appearanceTheme())));
+    wideChatLayout_ = new QCheckBox(QStringLiteral("Сообщения слева и аватары отправителей"));
+    wideChatLayout_->setChecked(settings.value("ui/wideChatLayout", true).toBool());
 
     fontSize_ = new QSpinBox;
     fontSize_->setRange(0, 24);
@@ -175,10 +180,11 @@ QWidget *SettingsDialog::createAppearancePage()
     fontSize_->setValue(settings.value("ui/fontSize", 0).toInt());
 
     form->addRow(QStringLiteral("&Стиль виджетов:"), style_);
-    form->addRow(QString(), oxygenPalette_);
+    form->addRow(QStringLiteral("&Цветовая схема:"), theme_);
     form->addRow(QStringLiteral("&Размер шрифта:"), fontSize_);
+    form->addRow(QStringLiteral("В развёрнутом окне:"), wideChatLayout_);
     if (!styles.contains(oxygen, Qt::CaseInsensitive)) {
-        auto *hint = new QLabel(QStringLiteral("Авто использует Fusion, пока Qt6 не видит плагин Oxygen."));
+        auto *hint = new QLabel(QStringLiteral("Плагин Oxygen для Qt6 не найден. Автовыбор поддерживает встроенное оформление."));
         hint->setWordWrap(true);
         form->addRow(hint);
     }
@@ -350,9 +356,11 @@ void SettingsDialog::apply()
 
     QSettings settings;
     settings.setValue("ui/style", style_->currentData());
-    settings.setValue("ui/oxygenPalette", oxygenPalette_->isChecked());
+    settings.setValue("ui/theme", theme_->currentData());
+    settings.setValue("ui/wideChatLayout", wideChatLayout_->isChecked());
     settings.setValue("ui/fontSize", fontSize_->value());
     applyAppearance();
+    emit appearanceChanged();
 }
 
 void SettingsDialog::logOut()

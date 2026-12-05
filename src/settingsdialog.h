@@ -18,6 +18,9 @@ class SettingsDialog : public QDialog {
 public:
     explicit SettingsDialog(TdClient *td, QWidget *parent = nullptr);
 
+signals:
+    void appearanceChanged();
+
 private slots:
     void apply();
     void changePhoto();
@@ -42,7 +45,8 @@ private:
 
     QComboBox *style_ = nullptr;
     QSpinBox *fontSize_ = nullptr;
-    QCheckBox *oxygenPalette_ = nullptr;
+    QComboBox *theme_ = nullptr;
+    QCheckBox *wideChatLayout_ = nullptr;
 
     QString origFirst_, origLast_, origUsername_, origBio_;
     bool profileLoaded_ = false;
